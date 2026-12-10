@@ -30,7 +30,7 @@ function dayFromToday(offset) {
 
 // ----- Data (načítají se živě z Firebase) -----
 let users = [];   // { id: e-mail, name, email, role }
-let events = [];  // { id, type, title, date, time, end, place, people: [e-maily], changed }
+let events = [];  // { id, type, title, date, time, end, place, people: [e-maily], cancelled, changedFields, updatedBy, createdAt, updatedAt }
 let usersLoaded = false;
 let eventsLoaded = false;
 let unsubUsers = null;  // vypínače živého sledování dat
@@ -53,6 +53,7 @@ const state = {
   view: 'shows',     // 'shows' | 'rehearsals' | 'calendar' | 'users'
   calMonth: null,    // zobrazený měsíc v kalendáři (1. den měsíce)
   selectedDay: null, // vybraný den v kalendáři (RRRR-MM-DD)
+  since: null,       // čas minulé návštěvy (ms) – co je novější, dostane štítek
 };
 
 // ----- Drobné pomocníky -----
@@ -377,10 +378,38 @@ function startApp(email, data) {
   loginMode = 'login';
   $('#login').hidden = true;
   $('#app').hidden = false;
+  state.since = null;
   listenUsers();
   listenEvents();
+  loadSince();
   render();
 }
+
+/* ----- Minulá návštěva (pro štítky „Nové“ / „Změna“) -----
+   Načte, kdy tu člověk byl naposledy, a uloží teď jako novou návštěvu. */
+async function loadSince() {
+  try {
+    const ref = db.collection('visits').doc(state.me.id);
+    const snap = await ref.get();
+    const last = snap.exists && snap.data().lastVisit;
+    state.since = last && last.toMillis ? last.toMillis() : null; // úplně poprvé nic neoznačovat
+    await ref.set({ lastVisit: firebase.firestore.FieldValue.serverTimestamp() });
+  } catch (err) {
+    state.since = null;
+  }
+  render();
+}
+
+// Aplikace otevřená na pozadí (např. na ploše mobilu): po návratu
+// po více než 30 minutách to bereme jako novou návštěvu
+let hiddenAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hiddenAt = Date.now();
+  } else if (state.me && hiddenAt && Date.now() - hiddenAt > 30 * 60 * 1000) {
+    loadSince();
+  }
+});
 
 function logout() {
   auth.signOut(); // zbytek zařídí handleUser(null)
@@ -467,12 +496,40 @@ function render() {
   $('#fab').hidden = !(canEdit() && state.view !== 'users');
 }
 
+/* ----- Štítky novinek a zrušení ----- */
+const FIELD_LABELS = { type: 'typ', title: 'název', date: 'datum', time: 'čas', end: 'čas', place: 'místo', people: 'obsazení' };
+const toMs = (t) => (t && t.toMillis ? t.toMillis() : 0);
+
+// Co se změnilo od minulé návštěvy („Nové“, „Změna: čas, místo“…), jinak ''
+function newsLabel(e) {
+  if (!state.since || !state.me || e.updatedBy === state.me.id) return ''; // vlastní změny neoznačovat
+  if (e.cancelled) return toMs(e.cancelledAt) > state.since ? 'Zrušeno' : '';
+  if (toMs(e.createdAt) > state.since) return 'Nové';
+  if (toMs(e.updatedAt) > state.since) {
+    if ((e.changedFields || []).includes('restored')) return 'Obnoveno';
+    const fields = [...new Set((e.changedFields || []).map((k) => FIELD_LABELS[k]).filter(Boolean))];
+    return fields.length ? 'Změna: ' + fields.join(', ') : 'Změna';
+  }
+  return '';
+}
+
+// Štítky za nadpisem karty
+function badges(e) {
+  if (e.cancelled) return `<span class="badge badge-cancelled${newsLabel(e) ? ' is-news' : ''}">Zrušeno</span>`;
+  const news = newsLabel(e);
+  return news ? `<span class="badge">${esc(news)}</span>` : '';
+}
+
 function renderTabs() {
   const tabs = [['shows', 'Představení'], ['rehearsals', 'Zkoušky'], ['calendar', 'Kalendář']];
   if (isAdmin()) tabs.push(['users', 'Uživatelé']);
+  // Počet novinek u Představení a Zkoušek
+  const today = dayFromToday(0);
+  const count = (type) => visibleEvents().filter((e) => e.type === type && e.date >= today && newsLabel(e)).length;
+  const counts = { shows: count('show'), rehearsals: count('rehearsal') };
   $('#tabs').innerHTML = tabs.map(([key, label]) => `
     <button class="tab ${state.view === key ? 'is-active' : ''}" type="button" data-view="${key}">
-      ${TAB_ICONS[key]}<span>${label}</span>
+      <span class="tab-icon">${TAB_ICONS[key]}${counts[key] ? `<span class="tab-count">${counts[key]}</span>` : ''}</span><span>${label}</span>
     </button>`).join('');
   $('#tabs').querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => {
     state.view = b.dataset.view;
@@ -488,11 +545,11 @@ function eventCard(e, showType) {
     : e.people.map(userName).join(', ');
   const editable = canEdit();
   return `
-    <article class="card type-${e.type} ${editable ? 'card-editable' : ''}" data-id="${e.id}" ${editable ? 'tabindex="0" role="button" aria-label="Upravit termín"' : ''}>
+    <article class="card type-${e.type}${e.cancelled ? ' is-cancelled' : ''} ${editable ? 'card-editable' : ''}" data-id="${e.id}" ${editable ? 'tabindex="0" role="button" aria-label="Upravit termín"' : ''}>
       <div class="card-time">${esc(e.time)}<span class="card-end">– ${esc(e.end)}</span></div>
       <div class="card-main">
         ${showType ? `<span class="type-tag">${TYPE_LABELS[e.type]}</span>` : ''}
-        <h3 class="card-title">${esc(e.title)}${e.changed ? '<span class="badge">Změna</span>' : ''}</h3>
+        <h3 class="card-title">${esc(e.title)}${badges(e)}</h3>
         <p class="card-place">${ICON_PIN}<span>${esc(e.place)}</span></p>
         <p class="card-people">${ICON_PEOPLE}<span>${esc(people)}</span></p>
       </div>
@@ -529,12 +586,12 @@ function nextCard(e) {
   const main = isShow ? e.place : e.title;
   const second = isShow ? e.title : e.place;
   return `
-    <article class="next type-${e.type} ${editable ? 'card-editable' : ''}" data-id="${e.id}" ${editable ? 'tabindex="0" role="button" aria-label="Upravit termín"' : ''}>
+    <article class="next type-${e.type}${e.cancelled ? ' is-cancelled' : ''} ${editable ? 'card-editable' : ''}" data-id="${e.id}" ${editable ? 'tabindex="0" role="button" aria-label="Upravit termín"' : ''}>
       <div class="next-top">
         <span class="next-label">${isShow ? 'Příští představení' : 'Příští zkouška'}</span>
         <span class="next-count">${daysText(e.date)}</span>
       </div>
-      <h3 class="next-main">${esc(main)}${e.changed ? '<span class="badge">Změna</span>' : ''}</h3>
+      <h3 class="next-main">${esc(main)}${badges(e)}</h3>
       <p class="next-second">${esc(second)}</p>
       <p class="next-when">${cap(fmtDay.format(fromKey(e.date)))} · ${esc(e.time)}–${esc(e.end)}</p>
       <p class="next-people">${ICON_PEOPLE}<span>${esc(people)}</span></p>
@@ -554,14 +611,14 @@ function showCard(e) {
     : e.people.map(userName).join(', ');
   // Hlavním nadpisem je místo – název hry bývá u více představení stejný
   return `
-    <article class="card type-show ${editable ? 'card-editable' : ''}" data-id="${e.id}" ${editable ? 'tabindex="0" role="button" aria-label="Upravit termín"' : ''}>
+    <article class="card type-show${e.cancelled ? ' is-cancelled' : ''} ${editable ? 'card-editable' : ''}" data-id="${e.id}" ${editable ? 'tabindex="0" role="button" aria-label="Upravit termín"' : ''}>
       <div class="card-date">
         <span class="cd-day">${d.getDate()}</span>
         <span class="cd-month">${MONTHS_SHORT[d.getMonth()]}</span>
         <span class="cd-wd">${WEEKDAYS_SHORT[d.getDay()]}</span>
       </div>
       <div class="card-main">
-        <h3 class="card-title">${esc(e.place)}${e.changed ? '<span class="badge">Změna</span>' : ''}</h3>
+        <h3 class="card-title">${esc(e.place)}${badges(e)}</h3>
         <p class="card-sub">${esc(e.title)}</p>
         <p class="card-place">${ICON_CLOCK}<span>${esc(e.time)}–${esc(e.end)}</span></p>
         <p class="card-people">${ICON_PEOPLE}<span>${esc(people)}</span></p>
@@ -578,9 +635,10 @@ function renderList(type) {
   if (!list.length) {
     html += `<div class="empty">${type === 'show' ? 'Žádná nadcházející představení.' : 'Žádné nadcházející zkoušky.'}</div>`;
   } else {
-    // Nejbližší termín velkou kartou nahoře, ostatní pod ním
-    html += nextCard(list[0]);
-    const rest = list.slice(1);
+    // Nejbližší (nezrušený) termín velkou kartou nahoře, ostatní pod ním
+    const heroIndex = list.findIndex((e) => !e.cancelled);
+    if (heroIndex >= 0) html += nextCard(list[heroIndex]);
+    const rest = list.filter((e, i) => i !== heroIndex);
     // Seskupení podle dne
     const groups = {};
     rest.forEach((e) => (groups[e.date] = groups[e.date] || []).push(e));
@@ -631,7 +689,7 @@ function renderCalendar() {
     const count = dayEvs.length;
     const cls = (key === today ? ' is-today' : '') + (key === state.selectedDay ? ' is-selected' : '');
     // Tečky obarvené podle typu (nejvýš 3)
-    const dots = dayEvs.slice(0, 3).map((e) => `<i class="dot-${e.type}"></i>`).join('');
+    const dots = dayEvs.slice(0, 3).map((e) => `<i class="dot-${e.type}${e.cancelled ? ' dot-cancelled' : ''}"></i>`).join('');
     cells += `
       <button class="cal-cell${cls}" type="button" data-day="${key}" aria-label="${d}.${count ? ' – počet termínů: ' + count : ''}">
         <span>${d}</span>
@@ -757,7 +815,7 @@ function closeSheet() {
    a mají aspoň jednoho společného člověka. */
 function findConflicts(data, ignoreId) {
   return events
-    .filter((ev) => ev.id !== ignoreId && ev.date === data.date && ev.time < data.end && data.time < ev.end)
+    .filter((ev) => ev.id !== ignoreId && !ev.cancelled && ev.date === data.date && ev.time < data.end && data.time < ev.end)
     .map((ev) => ({ ev, shared: ev.people.filter((p) => data.people.includes(p)) }))
     .filter((c) => c.shared.length > 0)
     .sort((a, b) => a.ev.time.localeCompare(b.ev.time));
@@ -803,9 +861,11 @@ function openEventForm(id) {
       <p class="form-error" id="form-error" hidden></p>
       <div class="form-warning" id="form-warning" hidden></div>
       <div class="actions">
-        ${existing ? '<button type="button" class="btn btn-danger" id="delete-event">Smazat</button>' : ''}
+        ${existing && !existing.cancelled ? '<button type="button" class="btn btn-danger" id="cancel-event">Zrušit termín</button>' : ''}
+        ${existing && existing.cancelled ? '<button type="button" class="btn btn-danger" id="restore-event">Obnovit</button>' : ''}
         <button type="submit" class="btn btn-primary" id="save-event">Uložit</button>
       </div>
+      ${existing ? '<button type="button" class="link-btn delete-link" id="delete-event">Smazat úplně (např. když byl zadaný omylem)</button>' : ''}
     </form>`);
 
   const form = $('#event-form');
@@ -873,10 +933,12 @@ function openEventForm(id) {
     $('#save-event').disabled = true;
     try {
       if (existing) {
-        // úprava → označit „Změna“
-        await db.collection('events').doc(existing.id).update({ ...data, changed: true, updatedAt: now });
+        // Zjistit, co se změnilo (pro štítek „Změna: čas, místo…“)
+        const changedFields = Object.keys(data).filter((k) => JSON.stringify(data[k]) !== JSON.stringify(existing[k]));
+        if (!changedFields.length) { closeSheet(); return; } // nic se nezměnilo
+        await db.collection('events').doc(existing.id).update({ ...data, changedFields, updatedAt: now, updatedBy: state.me.id });
       } else {
-        await db.collection('events').add({ ...data, changed: false, createdAt: now, updatedAt: now });
+        await db.collection('events').add({ ...data, cancelled: false, changedFields: [], createdAt: now, updatedAt: now, updatedBy: state.me.id });
       }
       closeSheet();
     } catch (err) {
@@ -886,9 +948,32 @@ function openEventForm(id) {
     }
   });
 
+  // Zrušení / obnovení termínu (zůstane v seznamu přeškrtnutý se štítkem „Zrušeno“)
+  async function setCancelled(cancelled) {
+    const now = firebase.firestore.FieldValue.serverTimestamp();
+    const change = cancelled
+      ? { cancelled: true, cancelledAt: now, changedFields: ['cancelled'] }
+      : { cancelled: false, changedFields: ['restored'] };
+    try {
+      await db.collection('events').doc(existing.id).update({ ...change, updatedAt: now, updatedBy: state.me.id });
+      closeSheet();
+    } catch (err) {
+      $('#form-error').textContent = 'Uložení se nepovedlo: ' + errorText(err);
+      $('#form-error').hidden = false;
+    }
+  }
+  if (existing && !existing.cancelled) {
+    $('#cancel-event').addEventListener('click', () => {
+      if (confirm(`Zrušit termín „${existing.title}“? Zůstane v seznamu označený jako zrušený.`)) setCancelled(true);
+    });
+  }
+  if (existing && existing.cancelled) {
+    $('#restore-event').addEventListener('click', () => setCancelled(false));
+  }
+
   if (existing) {
     $('#delete-event').addEventListener('click', async () => {
-      if (!confirm(`Opravdu smazat termín „${existing.title}“?`)) return;
+      if (!confirm(`Opravdu úplně smazat termín „${existing.title}“? Nikdo se nedozví, že byl zrušený.`)) return;
       try {
         await db.collection('events').doc(existing.id).delete();
         closeSheet();

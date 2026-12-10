@@ -251,6 +251,7 @@ button, input, select { font: inherit; color: inherit; }
 }
 .type-rehearsal .type-tag { color: var(--rehearsal); }
 .badge {
+  font-family: var(--font);
   display: inline-block;
   vertical-align: 2px;
   margin-left: 6px;
@@ -291,6 +292,31 @@ button, input, select { font: inherit; color: inherit; }
 .next-when { margin: 12px 0 0; font-weight: 600; }
 .next-people { display: flex; align-items: flex-start; gap: 6px; margin: 6px 0 0; font-size: 0.88rem; opacity: 0.85; }
 .next-people svg { flex: none; margin-top: 2px; }
+
+/* ===== Zrušený termín a štítky novinek ===== */
+.is-cancelled { opacity: 0.6; }
+.is-cancelled .card-title, .is-cancelled .next-main { text-decoration: line-through; }
+.badge-cancelled { background: var(--accent); color: #fff; text-decoration: none; display: inline-block; }
+.badge-cancelled.is-news { opacity: 1; box-shadow: 0 0 0 3px var(--accent-soft); }
+.dot-cancelled { opacity: 0.3; }
+.delete-link { display: block; margin: 0 auto; font-size: 0.85rem; color: var(--muted); }
+/* Počet novinek na záložce */
+.tab-icon { position: relative; display: inline-flex; }
+.tab-count {
+  position: absolute;
+  top: -6px;
+  right: -12px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 99px;
+  background: var(--amber);
+  color: #fff;
+  font-size: 0.7rem;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+}
 
 .empty {
   text-align: center;
